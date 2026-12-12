@@ -35,6 +35,6 @@ Run these from this folder (`step-01-hello-world/`):
 
 ## Reflection
 
-- What I learned:
-- What was hard, and how I got past it:
-- What I will learn next on my own:
+- What I learned: An MCP server gives an AI new tools (like `greet`), and by deploying it on Cloudflare, both Claude and ChatGPT connected to it through the same URL.
+- What was hard, and how I got past it: The test failed the first time with a 403 error because the Host header was missing (a security check); I added the header and then the test passed.
+- What I will learn next on my own: How to write good tool descriptions, so the AI picks the right tool.
