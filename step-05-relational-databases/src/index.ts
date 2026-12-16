@@ -1,0 +1,314 @@
+// Step 05: the server behind sign-in, now answering from a real sales database (Neon Postgres).
+//
+//   /mcp            🔒 needs a valid token: no token → 401 "sign in here"
+//   /login          sign in or create an account (email and password)
+//   /consent        "Allow <app> to use your Stockroom data?"
+//   /api/auth/*     Better Auth: sign-in, OAuth authorize and token, signing keys
+//   /.well-known/*  discovery: where Claude and ChatGPT find the sign-in server
+//
+//   D1   (AUTH_DB)       sign-in data only: users, companies, roles, connected apps
+//   Neon (DATABASE_URL)  business data: customers, categories, products, orders, order_items
+//
+// Tools (all read-only, all scoped to the caller's company):
+//   describe_schema            the tables, columns and keys
+//   answer_business_question   one of ten named questions, each a fixed query
+//   compare_designs            the same question asked of the flat spreadsheet and the 3NF tables
+//   list_company_members       admins only (from step 4)
+//
+// The company comes only from the verified token, never from the model's arguments, and the model
+// never sends SQL: it picks a named question, and the server runs SQL written in src/sales.ts.
+// Same stateless shape as before: a fresh McpServer for every request, nothing kept in memory.
+
+import { env } from "cloudflare:workers";
+import { createMcpHandler } from "agents/mcp/server";
+import { McpServer } from "@modelcontextprotocol/server";
+import { requireMcpAuth } from "@better-auth/mcp";
+import { z } from "zod";
+import { auth, baseURL, mcpResource } from "./auth.ts";
+import { withDb } from "./db.ts";
+import { consentPage, loginPage } from "./pages.ts";
+import {
+	BUSINESS_QUESTIONS,
+	BUSINESS_QUESTION_NAMES,
+	COMPARISONS,
+	COMPARISON_NAMES,
+	answerBusinessQuestion,
+	compareDesigns,
+	describeSchema,
+} from "./sales.ts";
+import { AccessDenied, type Identity, resolveIdentity } from "./tenant.ts";
+
+// A recoverable error: tells the model what went wrong AND what to do next, instead of throwing.
+function toolError(message: string) {
+	return { isError: true, content: [{ type: "text" as const, text: message }] };
+}
+
+// The caller's identity, put on the request by the /mcp lock (bottom of this file) after the token
+// was verified and the membership re-checked. Tools read it from here, never from their arguments.
+type Ctx = { http?: { authInfo?: { extra?: Record<string, unknown> } } };
+function who(ctx: Ctx): Identity {
+	const identity = ctx.http?.authInfo?.extra?.identity as Identity | undefined;
+	// Can't happen behind the lock; refusing is safer than guessing.
+	if (!identity) throw new AccessDenied("Not signed in.");
+	return identity;
+}
+
+// A database problem becomes a clear, recoverable tool error, and the details go to the log only
+// (they can name tables or hosts, which the model and the user don't need).
+async function fromDb<T>(work: () => Promise<T>): Promise<T | ReturnType<typeof toolError>> {
+	try {
+		return await work();
+	} catch (error) {
+		console.error(JSON.stringify({ event: "db_error", message: (error as Error).message }));
+		return toolError("The sales database didn't answer just now. Try again in a moment; if it keeps failing, tell the user the data is temporarily unavailable.");
+	}
+}
+
+// Rows are shown to the model as a small Markdown table, next to the same rows as structured data.
+function asTable(rows: Record<string, unknown>[]): string {
+	if (rows.length === 0) return "(no rows)";
+	const cols = Object.keys(rows[0]!);
+	const line = (cells: unknown[]) => `| ${cells.map((c) => String(c ?? "")).join(" | ")} |`;
+	return [line(cols), line(cols.map(() => "---")), ...rows.map((r) => line(cols.map((c) => r[c])))].join("\n");
+}
+
+const Row = z.record(z.string(), z.union([z.string(), z.number(), z.null()]));
+const READ_ONLY = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false } as const;
+
+function buildServer(): McpServer {
+	const server = new McpServer({ name: "learn-mcp-step-05", version: "1.0.0" });
+
+	server.registerTool(
+		"describe_schema",
+		{
+			title: "Describe the sales database",
+			description:
+				"Describe how the signed-in user's sales database is designed: its tables (customers, categories, products, orders, order_items), each table's columns and types, its primary key and its foreign keys. Use this when the user asks how the data is organized, what a table holds, how tables relate, or why the design is normalized. It returns the design, not the data.",
+			inputSchema: z.object({}),
+			outputSchema: z.object({
+				tables: z.array(
+					z.object({
+						table: z.string(),
+						columns: z.array(z.object({ name: z.string(), type: z.string(), nullable: z.boolean() })),
+						primaryKey: z.array(z.string()),
+						foreignKeys: z.array(z.object({ columns: z.array(z.string()), references: z.string() })),
+					}),
+				),
+			}),
+			annotations: READ_ONLY,
+		},
+		async (_args, ctx) => {
+			who(ctx); // signed-in users only; the design is the same for every company
+			return fromDb(async () => {
+				const tables = await withDb((db) => describeSchema(db));
+				const text = tables
+					.map(
+						(t) =>
+							`${t.table}: ${t.columns.map((c) => c.name).join(", ")}\n  primary key (${t.primaryKey.join(", ")})` +
+							t.foreignKeys.map((f) => `\n  (${f.columns.join(", ")}) → ${f.references}`).join(""),
+					)
+					.join("\n");
+				return {
+					content: [
+						{
+							type: "text" as const,
+							text: `The sales data is in third normal form: each fact is stored once, in the table it describes. Every key starts with org_id (the company), so no row can point at another company's row. order_items.unit_price is a copy on purpose: it keeps the price at the time of sale.\n\n${text}`,
+						},
+					],
+					structuredContent: { tables },
+				};
+			});
+		},
+	);
+
+	server.registerTool(
+		"answer_business_question",
+		{
+			title: "Answer a sales question",
+			description:
+				"Answer one of ten common sales questions from the signed-in user's company data, using a fixed, reviewed query. Pick the question that matches what the user asks: " +
+				Object.entries(BUSINESS_QUESTIONS)
+					.map(([name, q]) => `${name} (${q.description})`)
+					.join("; ") +
+				". If the user's question isn't one of these, say so instead of guessing. Amounts are in Pakistani rupees (PKR).",
+			inputSchema: z.object({
+				question: z.enum(BUSINESS_QUESTION_NAMES).describe("Which question to answer."),
+				limit: z.number().int().min(1).max(50).default(10).describe("How many rows to return (1 to 50, default 10)."),
+			}),
+			outputSchema: z.object({ question: z.string(), description: z.string(), rows: z.array(Row) }),
+			annotations: READ_ONLY,
+		},
+		async ({ question, limit }, ctx) => {
+			const { orgId } = who(ctx);
+			return fromDb(async () => {
+				const rows = await withDb((db) => answerBusinessQuestion(db, orgId, question, limit));
+				const { description } = BUSINESS_QUESTIONS[question];
+				const text =
+					rows.length === 0
+						? "Your company has no sales data yet, so there is nothing to answer from."
+						: `${description}\n\n${asTable(rows)}`;
+				return { content: [{ type: "text" as const, text }], structuredContent: { question, description, rows } };
+			});
+		},
+	);
+
+	server.registerTool(
+		"compare_designs",
+		{
+			title: "Compare the spreadsheet with the normalized design",
+			description:
+				"Ask the same question of the original flat sales spreadsheet and of the normalized (3NF) tables, and list the anomalies the spreadsheet causes, such as a customer with two cities or a category spelled two ways. Use this when the user asks why the data was redesigned, why the old spreadsheet gave wrong or inconsistent answers, or what normalization fixed. Questions: " +
+				Object.entries(COMPARISONS)
+					.map(([name, q]) => `${name} ("${q}")`)
+					.join("; ") +
+				".",
+			inputSchema: z.object({ question: z.enum(COMPARISON_NAMES).describe("Which question to ask of both designs.") }),
+			outputSchema: z.object({ question: z.string(), flat: z.array(Row), normalized: z.array(Row), anomalies: z.array(z.string()) }),
+			annotations: READ_ONLY,
+		},
+		async ({ question }, ctx) => {
+			const { orgId } = who(ctx);
+			return fromDb(async () => {
+				const result = await withDb((db) => compareDesigns(db, orgId, question));
+				const text = [
+					result.question,
+					"",
+					"From the flat spreadsheet:",
+					asTable(result.flat),
+					"",
+					"From the normalized tables:",
+					asTable(result.normalized),
+					"",
+					result.anomalies.length ? `Anomalies:\n${result.anomalies.map((a) => `- ${a}`).join("\n")}` : "No anomalies for this question.",
+				].join("\n");
+				return { content: [{ type: "text" as const, text }], structuredContent: result };
+			});
+		},
+	);
+
+	server.registerTool(
+		"list_company_members",
+		{
+			title: "List company members (admins only)",
+			description:
+				"List the people in the signed-in user's company, with each person's name, email and role (admin or member). Only company admins may use this; for anyone else it returns an error saying so. Use it when an admin asks who is in their team or company.",
+			inputSchema: z.object({}),
+			outputSchema: z.object({
+				members: z.array(
+					z.object({
+						name: z.string(),
+						email: z.string(),
+						role: z.string().describe("admin or member"),
+						joinedAt: z.string(),
+					}),
+				),
+			}),
+			annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+		},
+		async (_args, ctx) => {
+			const me = who(ctx);
+			// The role check runs on the server on every call. Hiding the tool wouldn't be enough:
+			// anyone who knows its name could still call it.
+			if (me.role !== "admin") {
+				return toolError("Only company admins can list the company's members (403 Forbidden). Ask an admin of your company if you need this.");
+			}
+			const { results } = await env.AUTH_DB.prepare(
+				`SELECT u."name" AS name, u."email" AS email, m."role" AS role, m."createdAt" AS joinedAt
+				 FROM "member" m JOIN "user" u ON u."id" = m."userId"
+				 WHERE m."organizationId" = ? ORDER BY m."createdAt" ASC LIMIT 200`,
+			)
+				.bind(me.orgId)
+				.all<{ name: string; email: string; role: string; joinedAt: string | number }>();
+			const members = results.map((r) => ({
+				name: r.name,
+				email: r.email,
+				role: r.role.includes("admin") || r.role.includes("owner") ? "admin" : "member",
+				joinedAt: new Date(r.joinedAt).toISOString(),
+			}));
+			const text = `Your company has ${members.length} member(s):\n` + members.map((m) => `- ${m.name} <${m.email}>, ${m.role}`).join("\n");
+			return { content: [{ type: "text", text }], structuredContent: { members } };
+		},
+	);
+
+	return server;
+}
+
+// Created once at module level. It keeps no request data, only the recipe (the factory).
+// The web apps that may call /mcp with a browser Origin header. The default list has only
+// localhost and this server's own address, which made Claude's and ChatGPT's calls fail with
+// 403 "Invalid Origin". Every call still needs a valid signed token, so this list is not the lock.
+const ALLOWED_ORIGIN_HOSTS = [
+	"localhost",
+	"127.0.0.1",
+	"[::1]",
+	new URL(baseURL).hostname,
+	"claude.ai",
+	"claude.com",
+	"chatgpt.com",
+	"chat.openai.com",
+];
+const mcpHandler = createMcpHandler(buildServer, { route: "/mcp", allowedOriginHostnames: ALLOWED_ORIGIN_HOSTS });
+
+// A 403 in JSON-RPC shape: the token was fine, but this person may not use this company's data.
+function forbidden(message: string): Response {
+	return Response.json({ jsonrpc: "2.0", id: null, error: { code: -32001, message } }, { status: 403 });
+}
+
+// 🔒 The lock on /mcp. requireMcpAuth checks the token's signature, issuer, audience (it must be
+// for THIS server's /mcp) and expiry. Without a valid token it answers 401 with a WWW-Authenticate
+// header pointing at /.well-known/oauth-protected-resource, which is how Claude and ChatGPT
+// discover where to sign in.
+// Its type is written out because the Worker's Env type is generated from this file's exports.
+const protectedMcp: (request: Request) => Promise<Response> = requireMcpAuth(
+	auth,
+	async (request, claims) => {
+		let identity: Identity;
+		try {
+			// The role is read from D1 now, on this request, not from when the user signed in.
+			identity = await resolveIdentity(env.AUTH_DB, claims);
+		} catch (error) {
+			if (error instanceof AccessDenied) return forbidden(error.message);
+			throw error;
+		}
+		const token = request.headers.get("authorization")?.replace(/^(Bearer|DPoP)\s+/i, "") ?? "";
+		const clientId = typeof claims.azp === "string" ? claims.azp : typeof claims.client_id === "string" ? claims.client_id : "unknown";
+		const scopes = typeof claims.scope === "string" ? claims.scope.split(" ").filter(Boolean) : [];
+		return mcpHandler.fetch(request, {
+			authInfo: {
+				token,
+				clientId,
+				scopes,
+				expiresAt: typeof claims.exp === "number" ? claims.exp : undefined,
+				resource: new URL(mcpResource),
+				extra: { identity },
+			},
+		});
+	},
+	{ resource: mcpResource },
+);
+
+const worker: ExportedHandler<Env> = {
+	async fetch(request: Request): Promise<Response> {
+		const response = await route(request);
+		// One short log line per request: method, path, MCP method and status. Never headers,
+		// tokens, cookies or query strings, which carry secrets during sign-in.
+		const { pathname } = new URL(request.url);
+		console.log(
+			JSON.stringify({ method: request.method, path: pathname, mcpMethod: request.headers.get("mcp-method") ?? undefined, status: response.status }),
+		);
+		return response;
+	},
+};
+
+function route(request: Request): Promise<Response> | Response {
+	const { pathname } = new URL(request.url);
+	if (pathname === "/mcp") return protectedMcp(request);
+	// Better Auth answers its own endpoints and the discovery documents.
+	if (pathname.startsWith("/api/auth/") || pathname.startsWith("/.well-known/")) return auth.handler(request);
+	if (request.method === "GET" && pathname === "/login") return loginPage();
+	if (request.method === "GET" && pathname === "/consent") return consentPage();
+	if (request.method === "GET" && pathname === "/") return Response.redirect(new URL("/login", request.url).toString(), 302);
+	return new Response("Not found", { status: 404 });
+}
+
+export default worker;
