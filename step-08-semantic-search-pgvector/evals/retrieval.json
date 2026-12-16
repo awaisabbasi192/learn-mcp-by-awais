@@ -1,0 +1,18 @@
+{
+	"about": "Twelve questions, six per company: five the company's policies answer, and one they don't (expect abstain). 'expect' is the rule that must be in the top three results.",
+	"questions": [
+		{ "company": "standard", "question": "Can I give a customer 8% off without asking anyone?", "expect": { "document": "discounts", "line": 1 } },
+		{ "company": "standard", "question": "A customer wants 15% off. Who has to approve that?", "expect": { "document": "discounts", "line": 2 } },
+		{ "company": "standard", "question": "The delivery arrived with broken bottles. What can the customer do?", "expect": { "document": "returns", "line": 2 } },
+		{ "company": "standard", "question": "How long does a customer have to send unopened goods back?", "expect": { "document": "returns", "line": 1 } },
+		{ "company": "standard", "question": "When can a new customer start buying on credit?", "expect": { "document": "credit-terms", "line": 2 } },
+		{ "company": "standard", "question": "What is the capital of France?", "expect": "abstain" },
+
+		{ "company": "strict", "question": "Can I give a customer 8% off without asking anyone?", "expect": { "document": "discounts", "line": 1 } },
+		{ "company": "strict", "question": "Will a customer get their money back in cash if they return goods?", "expect": { "document": "returns", "line": 1 } },
+		{ "company": "strict", "question": "The goods arrived damaged and the driver has already left. Can they still return them?", "expect": { "document": "returns", "line": 2 } },
+		{ "company": "strict", "question": "How many days does an approved customer have to pay an invoice?", "expect": { "document": "credit-terms", "line": 2 } },
+		{ "company": "strict", "question": "What happens when a customer is late paying?", "expect": { "document": "credit-terms", "line": 4 } },
+		{ "company": "strict", "question": "Who won the last cricket world cup?", "expect": "abstain" }
+	]
+}
