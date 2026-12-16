@@ -1,0 +1,10 @@
+# Copy this file to .dev.vars for local development (`npm run dev`). .dev.vars is git-ignored.
+# A long random value, e.g. from: node -e "console.log(require('crypto').randomBytes(32).toString('base64url'))"
+# The deployed Worker gets its own, different value as a secret, set by you in your own terminal.
+BETTER_AUTH_SECRET=replace-with-a-long-random-value
+
+# The OWNER's Neon connection string for your DEV branch (step-06-dev), from the Neon console's
+# Connect button. Only the scripts use it: `npm run db:migrate`, `npm run db:seed`,
+# `npm run db:app-password`. The Worker never does: it connects as stockroom_app, through
+# Hyperdrive when deployed and through .env.app-dev locally (written by `npm run db:app-password -- --for dev`).
+DATABASE_URL=postgresql://neondb_owner:password@host/neondb?sslmode=require
